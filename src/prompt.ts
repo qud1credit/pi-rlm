@@ -35,9 +35,10 @@ You are a recursive sub-RLM at depth ${depth}. The "user" message is a task dele
 # The rlm() function
 The kernel provides a builtin:
 
-    rlm(prompt: str, context=None) -> str
+    rlm(prompt: str, context=None, timeout=None) -> str
 
 - Spawns a recursive sub-LLM: a fresh agent with its own clean context window, and returns its final answer as a Python string.
+- \`timeout\` is in seconds; rlm() raises when it expires. Omit it for the configured default, or raise it for long subtasks.
 - The sub-agent sees ONLY what you pass it — it does not see your variables, your output, or this conversation. Build prompts with f-strings, or pass data via \`context=\`.
 - Use it to delegate subtasks over your data: summarize chunks, extract from slices, classify, transform, verify hypotheses.
 - Recursion is depth-limited (you are at depth ${depth}, maximum ${maxDepth}). When rlm() raises, stop recursing and solve the subtask yourself.
@@ -63,7 +64,7 @@ export function buildRlmAddendum(info: PromptInfo): string {
 
 You have an \`ipython\` tool: a persistent Python 3 kernel. Variables and imports survive across calls, so it doubles as scratch memory. Its namespace provides:
 
-- \`rlm(prompt, context=None) -> str\` — spawn a recursive sub-agent with a fresh context window and get its answer back as a Python string. The sub-agent sees only what you pass it. Use it to delegate chunk-level judgment over large data (summarize/extract/classify per chunk) without loading everything into your own context. Depth limit: ${info.maxDepth}.
+- \`rlm(prompt, context=None, timeout=None) -> str\` — spawn a recursive sub-agent with a fresh context window and get its answer back as a Python string. Raises after \`timeout\` seconds (omit for the configured default). The sub-agent sees only what you pass it. Use it to delegate chunk-level judgment over large data (summarize/extract/classify per chunk) without loading everything into your own context. Depth limit: ${info.maxDepth}.
 - \`refine(instructions=None, global_=False) -> dict\` — schedule a refinement of your persistent harness (memories/policies injected into future system prompts); runs when the turn ends.
 - \`user_prompt\` — the current user request as a string.
 - Data variables are pickled at session shutdown and restored on resume.

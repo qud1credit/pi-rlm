@@ -108,6 +108,7 @@ def main() -> None:
         msg = k.recv()
         if msg["type"] == "rlm_request":
             check("rlm request shape", msg["prompt"] == "say hi" and msg["depth"] == 1, repr(msg))
+            check("rlm timeout defaults to host config", msg["timeout"] is None, repr(msg))
             k.send({"type": "rlm_response", "id": msg["id"], "ok": True, "result": "HI"})
         elif msg["type"] == "result":
             r = msg
@@ -118,10 +119,15 @@ def main() -> None:
     r = k.wait_result()
     check("rlm result persisted", r["ok"] and r["result"] == "'HI'", repr(r))
 
-    k.send({"type": "exec", "id": 8, "code": "rlm('boom')"})
+    k.send({"type": "exec", "id": 20, "code": "rlm('x', timeout=-1)"})
+    r = k.wait_result()
+    check("rlm rejects a negative timeout", not r["ok"] and "ValueError" in r["stderr"], repr(r))
+
+    k.send({"type": "exec", "id": 8, "code": "rlm('boom', timeout=5)"})
     while True:
         msg = k.recv()
         if msg["type"] == "rlm_request":
+            check("rlm forwards timeout", msg["timeout"] == 5, repr(msg))
             k.send({"type": "rlm_response", "id": msg["id"], "ok": False, "error": "max depth reached"})
         elif msg["type"] == "result":
             r = msg

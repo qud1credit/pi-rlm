@@ -11,8 +11,11 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Usage } from "@earendil-works/pi-ai";
+import { loadChildConfig } from "./config.ts";
 
 const KILL_GRACE_MS = 5_000;
+// setTimeout fires immediately for delays above this.
+const MAX_TIMER_MS = 2 ** 31 - 1;
 const STDERR_CAP = 8_192;
 const MAX_PROMPT_BYTES = 1024 * 1024;
 const MAX_OUTPUT_CHARS = 64_000;
@@ -21,6 +24,8 @@ export interface PiJsonRunOptions {
 	cwd: string;
 	env?: NodeJS.ProcessEnv;
 	signal?: AbortSignal;
+	/** 0 disables the timeout */
+	timeoutSeconds: number;
 }
 
 export interface PiJsonRunResult {
@@ -54,6 +59,8 @@ export interface ChildRunOptions {
 	model?: string;
 	cwd: string;
 	signal?: AbortSignal;
+	/** defaults to childTimeoutSeconds from config.json; 0 disables the timeout */
+	timeoutSeconds?: number;
 }
 
 export function emptyUsage(): Usage {
@@ -109,10 +116,17 @@ export async function runPiJson(args: string[], opts: PiJsonRunOptions): Promise
 		let model: string | undefined;
 		let stopReason: string | undefined;
 		let errorMessage: string | undefined;
+		let terminationReason: string | undefined;
+		let timeoutTimer: NodeJS.Timeout | undefined;
+		let killTimer: NodeJS.Timeout | undefined;
 
 		const finish = (result: Omit<PiJsonRunResult, "usage" | "turns" | "model" | "stopReason">) => {
 			if (settled) return;
 			settled = true;
+			clearTimeout(timeoutTimer);
+			clearTimeout(killTimer);
+			opts.signal?.removeEventListener("abort", onAbort);
+			process.removeListener("exit", onParentExit);
 			resolve({ ...result, usage, turns, model, stopReason });
 		};
 
@@ -153,6 +167,31 @@ export async function runPiJson(args: string[], opts: PiJsonRunOptions): Promise
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 
+		const finishTerminated = () => {
+			finish({ ok: false, output, error: terminationReason });
+			proc.stdout.destroy();
+			proc.stderr.destroy();
+		};
+		const terminate = (reason: string) => {
+			if (settled || terminationReason) return;
+			terminationReason = reason;
+			if (proc.exitCode !== null || proc.signalCode !== null) {
+				finishTerminated();
+				return;
+			}
+			proc.kill("SIGTERM");
+			killTimer = setTimeout(() => proc.kill("SIGKILL"), KILL_GRACE_MS);
+		};
+		const onAbort = () => terminate("child pi was aborted");
+		// A terminated child must take its own rlm() children down with it.
+		const onParentExit = () => proc.kill("SIGTERM");
+		process.once("exit", onParentExit);
+
+		// "close" waits for every holder of the pipes, so a surviving descendant
+		// could block it forever. After a kill, "exit" is enough.
+		proc.on("exit", () => {
+			if (terminationReason) finishTerminated();
+		});
 		proc.stdout.on("data", (d) => {
 			buffer += d.toString();
 			const lines = buffer.split("\n");
@@ -184,34 +223,25 @@ export async function runPiJson(args: string[], opts: PiJsonRunOptions): Promise
 			}
 		});
 
-		if (opts.signal) {
-			const kill = () => {
-				proc.kill("SIGTERM");
-				setTimeout(() => {
-					if (!proc.killed) proc.kill("SIGKILL");
-				}, KILL_GRACE_MS);
-			};
-			if (opts.signal.aborted) kill();
-			else opts.signal.addEventListener("abort", kill, { once: true });
+		if (opts.timeoutSeconds > 0) {
+			timeoutTimer = setTimeout(
+				() => terminate(`child pi timed out after ${opts.timeoutSeconds}s`),
+				Math.min(opts.timeoutSeconds * 1000, MAX_TIMER_MS),
+			);
 		}
+		if (opts.signal?.aborted) onAbort();
+		else opts.signal?.addEventListener("abort", onAbort, { once: true });
 	});
 }
 
 /**
- * Extra extensions loaded into every child (`-e <path>` each), from the
- * comma-separated paths in PI_RLM_CHILD_EXTENSIONS (`~/` expanded). Children
- * run with --no-extensions, which also strips extensions that register model
- * providers (e.g. pi-claude-bridge); without reloading those, a parent on such
- * a model spawns children that exit with "Model not found".
+ * `-e <path>` for each configured child extension. Children run with
+ * --no-extensions, which also strips extensions that register model providers
+ * (e.g. pi-claude-bridge); without reloading those, a parent on such a model
+ * spawns children that exit with "Model not found".
  */
-export function childExtensionArgs(env: NodeJS.ProcessEnv = process.env): string[] {
-	const home = env.HOME ?? "";
-	return (env.PI_RLM_CHILD_EXTENSIONS ?? "")
-		.split(",")
-		.map((entry) => entry.trim())
-		.filter(Boolean)
-		.map((entry) => (entry.startsWith("~/") ? path.join(home, entry.slice(2)) : entry))
-		.flatMap((extensionPath) => ["-e", extensionPath]);
+export function childExtensionArgs(extensions: string[]): string[] {
+	return extensions.flatMap((extensionPath) => ["-e", extensionPath]);
 }
 
 export async function runChildRlm(opts: ChildRunOptions): Promise<ChildRunResult> {
@@ -225,6 +255,7 @@ export async function runChildRlm(opts: ChildRunOptions): Promise<ChildRunResult
 		};
 	}
 
+	const config = loadChildConfig();
 	const args = [
 		"--mode",
 		"json",
@@ -238,7 +269,7 @@ export async function runChildRlm(opts: ChildRunOptions): Promise<ChildRunResult
 		"--rlm",
 		"--rlm-max-depth",
 		String(opts.maxDepth),
-		...childExtensionArgs(),
+		...childExtensionArgs(config.extensions),
 	];
 	if (opts.model) args.push("--model", opts.model);
 	args.push(opts.prompt);
@@ -249,7 +280,12 @@ export async function runChildRlm(opts: ChildRunOptions): Promise<ChildRunResult
 		PI_RLM_MAX_DEPTH: String(opts.maxDepth),
 	};
 
-	const result = await runPiJson(args, { cwd: opts.cwd, env, signal: opts.signal });
+	const result = await runPiJson(args, {
+		cwd: opts.cwd,
+		env,
+		signal: opts.signal,
+		timeoutSeconds: opts.timeoutSeconds ?? config.timeoutSeconds,
+	});
 	if (result.output.length > MAX_OUTPUT_CHARS) {
 		result.output = `${result.output.slice(0, MAX_OUTPUT_CHARS)}\n... [rlm output truncated at ${MAX_OUTPUT_CHARS} chars]`;
 	}

@@ -21,6 +21,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { childExtensionArgs, runPiJson } from "./child.ts";
+import { type ChildConfig, loadChildConfig } from "./config.ts";
 
 export type HarnessKind = "memory" | "prompt";
 export type HarnessScope = "local" | "global";
@@ -291,6 +292,12 @@ export async function runRefinement(opts: {
 	cwd: string;
 	signal?: AbortSignal;
 }): Promise<RunRefinementResult> {
+	let config: ChildConfig;
+	try {
+		config = loadChildConfig();
+	} catch (err) {
+		return { ok: false, error: err instanceof Error ? err.message : String(err) };
+	}
 	const args = [
 		"--mode",
 		"json",
@@ -298,7 +305,7 @@ export async function runRefinement(opts: {
 		"--no-session",
 		"--no-extensions",
 		"--no-builtin-tools", // pure analysis: fast and cheap
-		...childExtensionArgs(),
+		...childExtensionArgs(config.extensions),
 	];
 	if (opts.model) args.push("--model", opts.model);
 	args.push(
@@ -309,7 +316,11 @@ export async function runRefinement(opts: {
 			conversation: opts.conversation,
 		}),
 	);
-	const result = await runPiJson(args, { cwd: opts.cwd, signal: opts.signal });
+	const result = await runPiJson(args, {
+		cwd: opts.cwd,
+		signal: opts.signal,
+		timeoutSeconds: config.timeoutSeconds,
+	});
 	if (!result.ok) return { ok: false, error: result.error ?? "refinement child failed", raw: result.output };
 	const proposal = parseProposal(result.output);
 	if (!proposal) {

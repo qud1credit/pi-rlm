@@ -51,7 +51,7 @@ export function registerIpythonTool(pi: ExtensionAPI, deps: IpythonToolDeps): vo
 		label: "IPython",
 		description: [
 			"Execute Python 3 code in a persistent kernel. Variables, imports and definitions survive between calls — use the namespace as long-term memory.",
-			"The kernel provides rlm(prompt, context=None) -> str, which spawns a recursive sub-agent with a fresh context window and returns its answer as a Python string. The sub-agent sees only what you pass it (f-strings or context=). Delegate chunk-level subtasks (summarize/extract/classify/transform) to rlm() and aggregate results in Python; rlm() results never enter this conversation unless you print them.",
+			"The kernel provides rlm(prompt, context=None, timeout=None) -> str, which spawns a recursive sub-agent with a fresh context window and returns its answer as a Python string. timeout is in seconds; rlm() raises when it expires. The sub-agent sees only what you pass it (f-strings or context=). Delegate chunk-level subtasks (summarize/extract/classify/transform) to rlm() and aggregate results in Python; rlm() results never enter this conversation unless you print them.",
 			"Also available: user_prompt (the current user request as a string).",
 			"Output: stdout, stderr, and the repr of a trailing expression. stdout is truncated (~50KB/2000 lines); store large data in variables and print small slices.",
 		].join(" "),

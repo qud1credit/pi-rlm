@@ -47,7 +47,7 @@
     "typescript": "^5.5.0"
   },
   "scripts": {
-    "test": "python3 test/shim_smoke.py",
+    "test": "python3 test/shim_smoke.py && node --test test/child.test.mjs",
     "typecheck": "tsc --noEmit"
   }
 }

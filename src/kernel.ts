@@ -42,6 +42,8 @@ export interface RlmRequest {
 	id: number;
 	prompt: string;
 	depth: number;
+	/** seconds; unset uses the configured default, 0 disables it */
+	timeout?: number;
 }
 
 export interface RlmReply {
@@ -270,7 +272,12 @@ export class KernelProcess {
 				this.rlmCount++;
 				this.opts
 					.onRlmRequest(
-						{ id: m.id, prompt: String(m.prompt ?? ""), depth: m.depth ?? this.opts.depth + 1 },
+						{
+							id: m.id,
+							prompt: String(m.prompt ?? ""),
+							depth: m.depth ?? this.opts.depth + 1,
+							timeout: m.timeout ?? undefined,
+						},
 						this.activeSignal,
 					)
 					.then((reply) => this.send({ type: "rlm_response", id: m.id, ...reply }))

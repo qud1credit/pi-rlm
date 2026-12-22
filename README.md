@@ -2,7 +2,7 @@
 
 [Recursive Language Models](https://alexzhang13.github.io/blog/2025/rlm/) for [pi](https://github.com/earendil-works/pi) — as a single extension, no fork required.
 
-The agent gets **one tool, `ipython`**: a persistent Python REPL whose namespace doubles as long-term memory. Inside that namespace lives `rlm(prompt, context=None)`, which spawns a **recursive sub-agent** (a fresh pi process with its own clean context window) and returns its answer as a plain Python string. Because sub-results land in REPL variables instead of the conversation, the agent can fan out over far more text than fits in its own context window.
+The agent gets **one tool, `ipython`**: a persistent Python REPL whose namespace doubles as long-term memory. Inside that namespace lives `rlm(prompt, context=None, timeout=None)`, which spawns a **recursive sub-agent** (a fresh pi process with its own clean context window) and returns its answer as a plain Python string. Because sub-results land in REPL variables instead of the conversation, the agent can fan out over far more text than fits in its own context window.
 
 This is a port of the RLM capabilities of [prime-agent](https://github.com/PrimeIntellect-ai/prime-agent) (which vendors a whole pi fork to get them) onto pi's public extension API — including the namespace snapshot and the continual harness (`/refine`).
 
@@ -90,17 +90,25 @@ Root agent = depth 0; each `rlm()` child is parent depth + 1. Requests beyond th
 | per launch | `pi --rlm --rlm-max-depth 3` |
 | environment | `PI_RLM_MAX_DEPTH=3` (`0` disables recursion) |
 
-### Provider-extension models
+### Child configuration
 
-Children run with `--no-extensions`, which also strips extensions that register
-model providers (such as `pi-claude-bridge`). A parent on such a model would
-spawn children that exit with "Model not found". List those extensions in
-`PI_RLM_CHILD_EXTENSIONS` (comma-separated paths, `~/` expanded) and every
-`rlm()` and refinement child loads them with `-e`:
+`~/.pi/agent/pi-rlm/config.json` configures every `rlm()` and refinement child.
+It is read on each spawn, so edits apply without a reload:
 
-```bash
-export PI_RLM_CHILD_EXTENSIONS=~/.pi/agent/npm/node_modules/pi-claude-bridge
+```json
+{
+  "childExtensions": ["~/.pi/agent/npm/node_modules/pi-claude-bridge"],
+  "childTimeoutSeconds": 600
+}
 ```
+
+- `childExtensions`: extensions to load with `-e`. Children run with
+  `--no-extensions`, which also strips extensions that register model providers
+  (such as `pi-claude-bridge`). Without them, children on such a model exit with
+  "Model not found". `PI_RLM_CHILD_EXTENSIONS` (comma-separated paths) overrides
+  this list.
+- `childTimeoutSeconds`: default 600, `0` disables. Override per call with
+  `rlm(prompt, timeout=1800)`.
 
 ### Commands & flags
 

@@ -9,7 +9,7 @@ no jupyter_client, no pip install required.
 The kernel owns a single global namespace that survives across executions.
 The namespace contains:
 
-  rlm(prompt, context=None) -> str
+  rlm(prompt, context=None, timeout=None) -> str
       Call a recursive sub-LLM through the host extension and return its
       final answer as a string. Blocks until the host responds.
 
@@ -21,7 +21,8 @@ Protocol (kernel -> host), one JSON object per line:
   {"type": "result", "id": int, "ok": bool, "stdout": str, "stderr": str,
    "result": str | None}
   {"type": "stream", "id": int, "stream": "stdout" | "stderr", "data": str}
-  {"type": "rlm_request", "id": int, "prompt": str, "depth": int}
+  {"type": "rlm_request", "id": int, "prompt": str, "depth": int,
+   "timeout": float | None}
   {"type": "set_done", "id": int}
   {"type": "vars", "id": int, "vars": [{"name", "type", "repr"}]}
 
@@ -48,6 +49,7 @@ host only sends rlm_response messages during that window.
 import ast
 import io
 import json
+import math
 import os
 import socket
 import sys
@@ -100,14 +102,20 @@ def _readline() -> dict:
     return json.loads(line)
 
 
-def rlm(prompt, context=None):
+def rlm(prompt, context=None, timeout=None):
     """Call a recursive sub-LLM. Returns its final answer as a string.
 
     The sub-agent sees only what you pass it — build prompts with f-strings
     or pass data via ``context``. Raises RuntimeError if the call fails or
     the maximum recursion depth is reached.
+
+    ``timeout`` is in seconds. None uses the configured default, 0 disables it.
     """
     global _rlm_counter
+    if timeout is not None:
+        timeout = float(timeout)
+        if not math.isfinite(timeout) or timeout < 0:
+            raise ValueError("rlm() timeout must be a finite number of seconds >= 0")
     text = str(prompt)
     if context is not None:
         if isinstance(context, str):
@@ -121,7 +129,13 @@ def rlm(prompt, context=None):
     with _rlm_lock:
         _rlm_counter += 1
         rid = _rlm_counter
-        _send({"type": "rlm_request", "id": rid, "prompt": text, "depth": RLM_DEPTH + 1})
+        _send({
+            "type": "rlm_request",
+            "id": rid,
+            "prompt": text,
+            "depth": RLM_DEPTH + 1,
+            "timeout": timeout,
+        })
         while True:
             msg = _readline()
             if msg.get("type") == "rlm_response" and msg.get("id") == rid:

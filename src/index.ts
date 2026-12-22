@@ -4,7 +4,7 @@
  * One extension, no fork:
  *   - `ipython` tool backed by a persistent Python kernel (unix socket +
  *     JSONL, stdlib-only shim — no ipykernel, no pip install)
- *   - `rlm(prompt, context=None)` inside the kernel → recursive sub-agents
+ *   - `rlm(prompt, context=None, timeout=None)` inside the kernel → recursive sub-agents
  *     spawned as child `pi` processes that load this same extension
  *   - RLM mode (`pi --rlm` or `/rlm`): active tools collapse to ipython
  *     only and the system prompt is replaced with the RLM prompt
@@ -128,6 +128,7 @@ export default function (pi: ExtensionAPI) {
 			model: lastModel,
 			cwd: lastCwd,
 			signal,
+			timeoutSeconds: req.timeout,
 		});
 		addUsage(nestedUsage, result.usage);
 		nestedRlmCalls++;
