@@ -29,7 +29,7 @@ You are a recursive sub-RLM at depth ${depth}. The "user" message is a task dele
 # Environment
 - Working directory: ${cwd}
 - Your only tool is \`ipython\`: it executes Python 3 in a persistent kernel. Variables, imports and functions survive across calls — the REPL namespace is your long-term memory.
-- Data variables (not functions or modules) are pickled when the session ends and restored when it resumes — you can treat the namespace as durable memory across restarts.
+- Data variables (not functions or modules) are pickled after each turn (up to 64 MB in total) and when the session ends, and restored when it resumes — you can treat the namespace as durable memory across restarts.
 - The current user request is always available in the kernel as the \`user_prompt\` string variable.
 
 # The rlm() and rlm_map() functions
@@ -71,7 +71,7 @@ You have an \`ipython\` tool: a persistent Python 3 kernel. Variables and import
 - \`rlm_map(prompts, contexts=None, concurrency=4, timeout=None, model=None) -> list\` — run independent rlm() calls in parallel (concurrency at most 8), results in input order. A failed call does not raise: its slot holds an exception object, so check \`isinstance(r, Exception)\` before aggregating.
 - \`refine(instructions=None, global_=False) -> dict\` — schedule a refinement of your persistent harness (memories/policies injected into future system prompts); runs when the turn ends.
 - \`user_prompt\` — the current user request as a string.
-- Data variables are pickled at session shutdown and restored on resume.
+- Data variables are pickled after each turn (up to 64 MB in total) and at session shutdown, and restored on resume.
 
 Print only small, decisive values from cells; keep bulk data in variables.`;
 }

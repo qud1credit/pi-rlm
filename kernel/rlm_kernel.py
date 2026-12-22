@@ -34,7 +34,8 @@ Protocol (host -> kernel):
   {"type": "exec", "id": int, "code": str}
   {"type": "set", "id": int, "name": str, "value": any}
   {"type": "vars_request", "id": int}
-  {"type": "snapshot_request", "id": int}   → {"type": "snapshot_done", ...}
+  {"type": "snapshot_request", "id": int, "max_bytes"?: int}
+   → {"type": "snapshot_done", ...}
   {"type": "rlm_response", "id": int, "ok": bool,
    "result"?: str, "error"?: str}
   {"type": "refine_response", "id": int, "scheduled": bool, "reason"?: str}
@@ -335,35 +336,70 @@ def _vars_snapshot() -> list:
     return items
 
 
-def _snapshot() -> dict:
-    """Pickle the data values of the namespace to SNAPSHOT_PATH (atomic)."""
+class _TooLarge(Exception):
+    pass
+
+
+class _SizeCounter:
+    """Write-only sink that measures a pickle without keeping it in memory."""
+
+    def __init__(self, limit: int):
+        self.size = 0
+        self._limit = limit
+
+    def write(self, data) -> int:
+        n = memoryview(data).nbytes
+        self.size += n
+        if self.size > self._limit:
+            raise _TooLarge
+        return n
+
+
+def _snapshot(max_bytes=None) -> dict:
+    """Pickle the data values of the namespace to SNAPSHOT_PATH (atomic).
+
+    If the values add up to more than ``max_bytes``, nothing is written. On any
+    failure the previous snapshot stays in place.
+    """
     import pickle
 
     if not SNAPSHOT_PATH:
         return {"ok": False, "saved": [], "skipped": [], "error": "no snapshot path configured"}
     payload = {}
-    saved, skipped = [], []
-    for name, value in list(_NAMESPACE.items()):
-        if name.startswith("__") or name in _HOST_NAMES:
-            continue
-        try:
-            blob = pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
-        except Exception:
-            skipped.append(name)  # modules, cell-defined functions/classes, …
-            continue
-        if len(blob) > SNAPSHOT_VALUE_CAP:
-            skipped.append(name)
-            continue
-        payload[name] = value
-        saved.append(name)
+    skipped = []
+    total = 0
+    tmp = SNAPSHOT_PATH + ".tmp"
     try:
-        tmp = SNAPSHOT_PATH + ".tmp"
+        for name, value in list(_NAMESPACE.items()):
+            if name.startswith("__") or name in _HOST_NAMES:
+                continue
+            counter = _SizeCounter(SNAPSHOT_VALUE_CAP)
+            try:
+                pickle.dump(value, counter, protocol=pickle.HIGHEST_PROTOCOL)
+            except Exception:
+                skipped.append(name)  # modules, cell-defined functions/classes, oversized values, …
+                continue
+            total += counter.size
+            if max_bytes is not None and total > max_bytes:
+                return {
+                    "ok": False,
+                    "saved": [],
+                    "skipped": skipped,
+                    "error": f"namespace is larger than {max_bytes} bytes",
+                    "too_large": True,
+                }
+            payload[name] = value
         with open(tmp, "wb") as fh:
             pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
         os.replace(tmp, SNAPSHOT_PATH)
-    except OSError as exc:
-        return {"ok": False, "saved": [], "skipped": skipped, "error": str(exc)}
-    return {"ok": True, "saved": saved, "skipped": skipped}
+    except (Exception, KeyboardInterrupt) as exc:
+        # An error escaping from here would end the kernel's main loop.
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return {"ok": False, "saved": [], "skipped": skipped, "error": f"{type(exc).__name__}: {exc}"}
+    return {"ok": True, "saved": list(payload), "skipped": skipped}
 
 
 def _restore() -> list:
@@ -439,7 +475,7 @@ def main() -> None:
                 break
         elif mtype == "snapshot_request":
             try:
-                _send({"type": "snapshot_done", "id": mid, **_snapshot()})
+                _send({"type": "snapshot_done", "id": mid, **_snapshot(msg.get("max_bytes"))})
             except Exception:
                 break
         # rlm_response / refine_response with no waiter are ignored.

@@ -101,7 +101,11 @@ export function registerIpythonTool(pi: ExtensionAPI, deps: IpythonToolDeps): vo
 				);
 			}
 			if (result.restarted) {
-				parts.push("[kernel restarted — all previous variables were lost]");
+				parts.push(
+					result.restoredVars.length > 0
+						? "[kernel restarted — changes since that snapshot were lost, along with functions, classes and imports]"
+						: "[kernel restarted — all previous variables were lost]",
+				);
 			}
 
 			const stdout = truncateHead(result.stdout, {

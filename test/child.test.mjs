@@ -96,18 +96,24 @@ test("child output survives a character split across chunks", async () => {
 	assert.equal((await run("unicode")).output, "日本");
 });
 
-test("kernel requests survive characters split across socket chunks", async () => {
-	const context = "日本語é".repeat(50_000);
-	const received = [];
-	const kernel = new KernelProcess({
+const makeKernel = (options = {}) =>
+	new KernelProcess({
 		pythonPath: "python3",
 		kernelPath: fileURLToPath(new URL("../kernel/rlm_kernel.py", import.meta.url)),
 		depth: 0,
+		onRlmRequest: async () => ({ ok: true, result: "" }),
+		onRefineRequest: async () => ({ scheduled: false }),
+		...options,
+	});
+
+test("kernel requests survive characters split across socket chunks", async () => {
+	const context = "日本語é".repeat(50_000);
+	const received = [];
+	const kernel = makeKernel({
 		onRlmRequest: async (request) => {
 			received.push(request.prompt);
 			return { ok: true, result: "" };
 		},
-		onRefineRequest: async () => ({ scheduled: false }),
 	});
 	try {
 		await kernel.exec("rlm_map(['p'] * 4, contexts=['日本語é' * 50_000] * 4)");
@@ -116,6 +122,42 @@ test("kernel requests survive characters split across socket chunks", async () =
 	}
 	assert.equal(received.length, 4);
 	assert.ok(received.every((prompt) => prompt === `p\n\n${context}`));
+});
+
+test("a killed kernel restores the last snapshot", async () => {
+	const kernel = makeKernel({ snapshotPath: join(agentDir, "crash.pickle") });
+	try {
+		await kernel.exec("saved = 'keep'");
+		assert.equal((await kernel.snapshotIfChanged(1024)).ok, true);
+		assert.equal(await kernel.snapshotIfChanged(1024), null);
+		await kernel.exec("unsaved = 1");
+		process.kill(kernel.stats.pid, "SIGKILL");
+		await waitFor(() => !kernel.isReady);
+		const result = await kernel.exec("saved, 'unsaved' in globals()");
+		assert.equal(result.result, "('keep', False)");
+		assert.equal(result.restarted, true);
+		assert.deepEqual(result.restoredVars, ["saved"]);
+	} finally {
+		await kernel.shutdown();
+	}
+});
+
+test("a snapshot requested during rlm() waits for the cell", async () => {
+	let snapshot;
+	const kernel = makeKernel({
+		snapshotPath: join(agentDir, "busy.pickle"),
+		onRlmRequest: async () => {
+			snapshot = kernel.snapshot();
+			await sleep(100);
+			return { ok: true, result: "answer" };
+		},
+	});
+	try {
+		await kernel.exec("r = rlm('x')");
+		assert.deepEqual((await snapshot).saved, ["r"]);
+	} finally {
+		await kernel.shutdown();
+	}
 });
 
 test("many parallel children share one exit listener", async () => {

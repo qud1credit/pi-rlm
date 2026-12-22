@@ -67,7 +67,7 @@ len(notes), failed                      # repr of trailing expr is returned
 
 ### Namespace snapshots
 
-When the session ends, picklable data variables are pickled to `~/.pi/agent/pi-rlm/snapshots/<session-id>.pickle`; resuming the session restores them at kernel boot (functions, classes and modules are skipped — re-define those). `/new` starts fresh, `/rlm restart` wipes on purpose, ephemeral sessions (`--no-session`) skip persistence. Snapshots older than 30 days are garbage-collected.
+After each turn that ran a cell, and when the session ends, picklable data variables are pickled to `~/.pi/agent/pi-rlm/snapshots/<session-id>.pickle`. They are restored when the session resumes or the kernel restarts after a crash (functions, classes and modules are skipped — re-define those). Per-turn saves are skipped while the variables add up to more than 64 MB, so a crash then falls back to the last save that fit. Single values over 64 MB are never saved. `/new` starts fresh, `/rlm restart` wipes on purpose, ephemeral sessions (`--no-session`) skip persistence. Snapshots older than 30 days are garbage-collected.
 
 ### Continual harness (`/refine`)
 
@@ -136,7 +136,7 @@ It is read on each spawn, so edits apply without a reload:
 - **Sub-agents are child pi processes** (`--mode json -p --no-session --no-extensions -e <this extension> --rlm`), the pattern from pi's subagent example. They inherit the session's model unless `childModel` or `model=` is set, and may recurse until the depth budget runs out.
 - **Nested usage accounting**: child token/cost totals roll up onto the `ipython` tool result, so footer and `/session` totals include recursion.
 - **Compaction**: the kernel survives it; pi-rlm injects a namespace snapshot (variable names/types) after compaction so the model doesn't lose track of REPL state.
-- **Snapshots**: data survives restarts too — the namespace is pickled per session at shutdown and restored on resume.
+- **Snapshots**: data survives restarts too — the namespace is pickled per session after each turn and at shutdown, and restored on resume or after a kernel crash.
 - `rlm()` results **never enter the parent's context** — only what cells print. That's the context-engineering point of RLM, and it falls out of the socket design for free.
 - **Need packages?** The kernel is stdlib-only by design, but nothing stops a cell from `import subprocess; subprocess.run([sys.executable, "-m", "pip", "install", "--user", "pandas"])`. A managed venv is deliberately out of scope.
 

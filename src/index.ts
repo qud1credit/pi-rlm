@@ -8,8 +8,8 @@
  *     spawned as child `pi` processes that load this same extension
  *   - RLM mode (`pi --rlm` or `/rlm`): active tools collapse to ipython
  *     only and the system prompt is replaced with the RLM prompt
- *   - namespace snapshots: picklable kernel data is saved per session and
- *     restored when the session resumes
+ *   - namespace snapshots: picklable kernel data is saved after each turn and
+ *     on exit, and restored when the session resumes or the kernel restarts
  *   - continual harness (`/refine`, `refine()` in the kernel): persistent
  *     memories/policies, refined by a tool-less child LLM analyzing the
  *     trajectory, injected into the system prompt on every turn
@@ -48,12 +48,15 @@ const DEFAULT_MAX_DEPTH = 2;
 const MODE_ENTRY_TYPE = "pi-rlm:mode";
 const FALLBACK_DEFAULT_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls", "ipython"];
 const SNAPSHOT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+// The next cell waits for a running save. The worst case, millions of small
+// objects, takes about a second at this size.
+const TURN_SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024;
 
 function cleanupOldSnapshots(dir: string): void {
 	try {
 		const now = Date.now();
 		for (const name of readdirSync(dir)) {
-			if (!name.endsWith(".pickle")) continue;
+			if (!/\.pickle(\.tmp)?$/.test(name)) continue;
 			const full = join(dir, name);
 			try {
 				if (now - statSync(full).mtimeMs > SNAPSHOT_MAX_AGE_MS) unlinkSync(full);
@@ -102,6 +105,7 @@ export default function (pi: ExtensionAPI) {
 	let lastModel: string | undefined;
 	let pendingRefinement: { instructions?: string; scope: HarnessScope } | null = null;
 	let refineInFlight = false;
+	let warnedSnapshotTooLarge = false;
 
 	// Replaced for each cell. Requests hold on to their own cell's accumulator, so
 	// children that outlive an aborted cell are not billed to the next one.
@@ -303,6 +307,24 @@ export default function (pi: ExtensionAPI) {
 			? buildRlmSystemPrompt(info)
 			: `${event.systemPrompt}\n\n${buildRlmAddendum(info)}`;
 		return { systemPrompt: harness ? `${base}\n\n${harness}` : base };
+	});
+
+	// Save after every turn so a crash loses at most the current one. Not
+	// awaited, so the model can start its next turn while the kernel writes.
+	pi.on("turn_end", (_event, ctx) => {
+		void kernel
+			?.snapshotIfChanged(TURN_SNAPSHOT_MAX_BYTES)
+			.then((reply) => {
+				if (!reply?.too_large || warnedSnapshotTooLarge) return;
+				warnedSnapshotTooLarge = true;
+				if (ctx.hasUI) {
+					ctx.ui.notify(
+						"pi-rlm: kernel variables exceed 64 MB, so they are saved only on exit, not after each turn",
+						"warning",
+					);
+				}
+			})
+			.catch(() => {});
 	});
 
 	// A refinement scheduled via refine() in the kernel runs once the turn

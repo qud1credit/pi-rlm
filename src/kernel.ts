@@ -27,7 +27,7 @@ export interface ExecResult {
 	result: string | null;
 	/** the cell was interrupted via the abort signal */
 	cancelled: boolean;
-	/** the kernel was (re)booted for this cell — previous variables are gone */
+	/** the kernel was (re)booted for this cell — variables not in restoredVars are gone */
 	restarted: boolean;
 	/** variables restored from the session snapshot (non-empty only on the first cell after a boot that restored) */
 	restoredVars: string[];
@@ -70,6 +70,8 @@ export interface SnapshotReply {
 	saved?: string[];
 	skipped?: string[];
 	error?: string;
+	/** nothing was written because the namespace exceeds the requested limit */
+	too_large?: boolean;
 }
 
 export interface KernelOptions {
@@ -84,6 +86,7 @@ export interface KernelOptions {
 
 const BOOT_TIMEOUT_MS = 30_000;
 const INTERRUPT_GRACE_MS = 4_000;
+const SNAPSHOT_TIMEOUT_MS = 15_000;
 const PYTHON_LOG_CAP = 4_000;
 
 export class KernelProcess {
@@ -109,6 +112,7 @@ export class KernelProcess {
 	private rlmCount = 0;
 	private restarts = 0;
 	private restoredVars: string[] = [];
+	private ranSinceSnapshot = false;
 
 	constructor(opts: KernelOptions) {
 		this.opts = opts;
@@ -412,6 +416,7 @@ export class KernelProcess {
 				restoredVars,
 			};
 		} finally {
+			this.ranSinceSnapshot = true;
 			if (killTimer) clearTimeout(killTimer);
 			options.signal?.removeEventListener("abort", onAbort);
 			this.activeSignal = undefined;
@@ -438,28 +443,48 @@ export class KernelProcess {
 		});
 	}
 
-	/** Persist picklable namespace values to the snapshot file. Best-effort. */
-	async snapshot(): Promise<SnapshotReply> {
+	/**
+	 * Persist picklable namespace values to the snapshot file. Best-effort.
+	 * Queued behind running cells, because a cell waiting on rlm() discards
+	 * every other message. The timeout includes that wait, so a stuck cell
+	 * cannot block shutdown.
+	 */
+	async snapshot(maxBytes?: number): Promise<SnapshotReply> {
 		if (!this.ready || !this.opts.snapshotPath) {
 			return { ok: false, error: "kernel not running or no snapshot path" };
 		}
+		this.ranSinceSnapshot = false;
 		const id = this.nextId++;
-		return new Promise<SnapshotReply>((resolve) => {
-			const timer = setTimeout(() => {
-				if (this.pending.delete(id)) resolve({ ok: false, error: "snapshot timed out" });
-			}, 15_000);
-			this.pending.set(id, {
-				resolve: (v: unknown) => {
-					clearTimeout(timer);
-					resolve(v as SnapshotReply);
-				},
-				reject: () => {
-					clearTimeout(timer);
-					resolve({ ok: false, error: "kernel went away" });
-				},
-			});
-			this.send({ type: "snapshot_request", id });
+		let settled = false;
+		let settle!: (reply: SnapshotReply) => void;
+		const reply = new Promise<SnapshotReply>((resolve) => {
+			const timer = setTimeout(() => settle({ ok: false, error: "snapshot timed out" }), SNAPSHOT_TIMEOUT_MS);
+			settle = (value) => {
+				settled = true;
+				clearTimeout(timer);
+				this.pending.delete(id);
+				resolve(value);
+			};
 		});
+		this.queue = this.queue.then(() => {
+			if (settled) return;
+			if (!this.ready) {
+				settle({ ok: false, error: "kernel went away" });
+				return;
+			}
+			this.pending.set(id, {
+				resolve: (v: unknown) => settle(v as SnapshotReply),
+				reject: () => settle({ ok: false, error: "kernel went away" }),
+			});
+			this.send({ type: "snapshot_request", id, max_bytes: maxBytes });
+			return reply;
+		});
+		return reply;
+	}
+
+	/** Snapshot only if a cell ran since the last one. Returns null when there was nothing to do. */
+	async snapshotIfChanged(maxBytes: number): Promise<SnapshotReply | null> {
+		return this.ranSinceSnapshot ? this.snapshot(maxBytes) : null;
 	}
 
 	async shutdown(): Promise<void> {

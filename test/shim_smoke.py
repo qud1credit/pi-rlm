@@ -223,6 +223,34 @@ def main() -> None:
         repr(msg),
     )
     check("snapshot file exists", os.path.exists(snapshot_path))
+
+    before = open(snapshot_path, "rb").read()
+    k.send({"type": "snapshot_request", "id": 12, "max_bytes": 5})
+    msg = k.wait("snapshot_done")
+    check("oversized snapshot is refused", not msg["ok"] and msg.get("too_large") is True, repr(msg))
+    check("refused snapshot keeps the previous file", open(snapshot_path, "rb").read() == before)
+
+    # Picklable while measuring, but fails in the final write.
+    code = (
+        "import collections\n"
+        "class Flaky(collections.UserList):\n"
+        "    calls = 0\n"
+        "    def __reduce__(self):\n"
+        "        Flaky.calls += 1\n"
+        "        if Flaky.calls > 1: raise RuntimeError('changed during save')\n"
+        "        return (list, ())\n"
+        "flaky = Flaky()"
+    )
+    k.send({"type": "exec", "id": 40, "code": code})
+    k.wait_result()
+    k.send({"type": "snapshot_request", "id": 13})
+    msg = k.wait("snapshot_done")
+    check("failed write is reported", not msg["ok"] and "changed during save" in msg["error"], repr(msg))
+    check("failed write keeps the previous file", open(snapshot_path, "rb").read() == before)
+    check("failed write leaves no temp file", not os.path.exists(snapshot_path + ".tmp"))
+    k.send({"type": "exec", "id": 41, "code": "x"})
+    r = k.wait_result()
+    check("kernel survives a failed write", r["ok"] and r["result"] == "285", repr(r))
     k.stop()
 
     # ----------------------------------------------------- second lifecycle
