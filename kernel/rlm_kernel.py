@@ -9,9 +9,13 @@ no jupyter_client, no pip install required.
 The kernel owns a single global namespace that survives across executions.
 The namespace contains:
 
-  rlm(prompt, context=None, timeout=None) -> str
+  rlm(prompt, context=None, timeout=None, model=None) -> str
       Call a recursive sub-LLM through the host extension and return its
       final answer as a string. Blocks until the host responds.
+
+  rlm_map(prompts, contexts=None, concurrency=4, timeout=None, model=None) -> list
+      Run several rlm() calls at once. Results keep input order; a failed
+      call yields a RuntimeError in its slot instead of raising.
 
   user_prompt : str
       The current user request, injected by the host before each turn.
@@ -22,7 +26,7 @@ Protocol (kernel -> host), one JSON object per line:
    "result": str | None}
   {"type": "stream", "id": int, "stream": "stdout" | "stderr", "data": str}
   {"type": "rlm_request", "id": int, "prompt": str, "depth": int,
-   "timeout": float | None}
+   "timeout": float | None, "model": str | None}
   {"type": "set_done", "id": int}
   {"type": "vars", "id": int, "vars": [{"name", "type", "repr"}]}
 
@@ -40,10 +44,11 @@ picklable namespace values from it at boot (advertised in "ready") and
 writes it on snapshot_request. Only data is pickled — cell-defined
 functions/classes, modules and builtins are skipped.
 
-Concurrency note: the main thread is the only socket reader. rlm() calls
-(including from user-spawned threads) are serialized with a lock; while an
-rlm() call is blocked waiting, the lock holder is the only reader, and the
-host only sends rlm_response messages during that window.
+Concurrency note: the main thread is the only socket reader. rlm() and
+rlm_map() calls (including from user-spawned threads) are serialized with a
+lock; while one is blocked waiting, the lock holder is the only reader, and
+the host only sends rlm_response messages during that window. rlm_map() has
+several requests in flight and matches the responses by id.
 """
 
 import ast
@@ -65,8 +70,10 @@ MAX_REPR_CHARS = 100_000
 VAR_SNAPSHOT_LIMIT = 200
 # Never pickle a single value larger than this.
 SNAPSHOT_VALUE_CAP = 64 * 1024 * 1024
+# Each rlm_map() slot is a full pi process.
+MAX_CONCURRENCY = 8
 # Names injected by the host; never snapshotted.
-_HOST_NAMES = frozenset(("rlm", "refine", "user_prompt"))
+_HOST_NAMES = frozenset(("rlm", "rlm_map", "refine", "user_prompt"))
 
 
 def _die(msg: str, code: int = 2) -> "None":
@@ -102,7 +109,49 @@ def _readline() -> dict:
     return json.loads(line)
 
 
-def rlm(prompt, context=None, timeout=None):
+def _build_prompt(prompt, context) -> str:
+    text = str(prompt)
+    if context is None:
+        return text
+    if isinstance(context, str):
+        payload = context
+    else:
+        try:
+            payload = json.dumps(context, ensure_ascii=False, default=str)
+        except Exception:
+            payload = str(context)
+    return f"{text}\n\n{payload}"
+
+
+def _child_options(timeout, model) -> dict:
+    if timeout is not None:
+        timeout = float(timeout)
+        if not math.isfinite(timeout) or timeout < 0:
+            raise ValueError("rlm() timeout must be a finite number of seconds >= 0")
+    if model is not None and (not isinstance(model, str) or not model.strip()):
+        raise ValueError('rlm() model must be a "provider/model" string')
+    return {"timeout": timeout, "model": model}
+
+
+def _send_rlm_request(text: str, options: dict) -> int:
+    """Send one request and return its id. The caller must hold _rlm_lock."""
+    global _rlm_counter
+    _rlm_counter += 1
+    _send({
+        "type": "rlm_request",
+        "id": _rlm_counter,
+        "prompt": text,
+        "depth": RLM_DEPTH + 1,
+        **options,
+    })
+    return _rlm_counter
+
+
+def _rlm_error(msg: dict) -> RuntimeError:
+    return RuntimeError(f"rlm() failed: {msg.get('error', 'unknown error')}")
+
+
+def rlm(prompt, context=None, timeout=None, model=None):
     """Call a recursive sub-LLM. Returns its final answer as a string.
 
     The sub-agent sees only what you pass it — build prompts with f-strings
@@ -110,39 +159,55 @@ def rlm(prompt, context=None, timeout=None):
     the maximum recursion depth is reached.
 
     ``timeout`` is in seconds. None uses the configured default, 0 disables it.
+    ``model`` is "provider/model". None uses the configured default.
     """
-    global _rlm_counter
-    if timeout is not None:
-        timeout = float(timeout)
-        if not math.isfinite(timeout) or timeout < 0:
-            raise ValueError("rlm() timeout must be a finite number of seconds >= 0")
-    text = str(prompt)
-    if context is not None:
-        if isinstance(context, str):
-            payload = context
-        else:
-            try:
-                payload = json.dumps(context, ensure_ascii=False, default=str)
-            except Exception:
-                payload = str(context)
-        text = f"{text}\n\n{payload}"
+    text = _build_prompt(prompt, context)
+    options = _child_options(timeout, model)
     with _rlm_lock:
-        _rlm_counter += 1
-        rid = _rlm_counter
-        _send({
-            "type": "rlm_request",
-            "id": rid,
-            "prompt": text,
-            "depth": RLM_DEPTH + 1,
-            "timeout": timeout,
-        })
+        rid = _send_rlm_request(text, options)
         while True:
             msg = _readline()
             if msg.get("type") == "rlm_response" and msg.get("id") == rid:
                 if msg.get("ok"):
                     return msg.get("result", "")
-                raise RuntimeError(f"rlm() failed: {msg.get('error', 'unknown error')}")
+                raise _rlm_error(msg)
             # Anything else while waiting is unexpected; ignore it.
+
+
+def rlm_map(prompts, contexts=None, concurrency=4, timeout=None, model=None):
+    """Run rlm() for each prompt, several at a time. Returns a list in input order.
+
+    ``contexts`` pairs one context with each prompt. A failed call puts a
+    RuntimeError in its slot instead of raising, so check results with
+    ``isinstance(r, Exception)``. ``concurrency`` is capped at 8. ``timeout``
+    and ``model`` apply to each call, as in rlm().
+    """
+    if isinstance(prompts, str) or isinstance(contexts, str):
+        raise TypeError("rlm_map() prompts and contexts must be lists, not strings")
+    prompts = list(prompts)
+    contexts = [None] * len(prompts) if contexts is None else list(contexts)
+    if len(contexts) != len(prompts):
+        raise ValueError(f"rlm_map() got {len(prompts)} prompts but {len(contexts)} contexts")
+    concurrency = min(int(concurrency), MAX_CONCURRENCY)
+    if concurrency < 1:
+        raise ValueError("rlm_map() concurrency must be at least 1")
+    texts = [_build_prompt(p, c) for p, c in zip(prompts, contexts)]
+    options = _child_options(timeout, model)
+
+    results = [None] * len(texts)
+    in_flight = {}  # request id -> index into results
+    next_index = 0
+    with _rlm_lock:
+        while next_index < len(texts) or in_flight:
+            while next_index < len(texts) and len(in_flight) < concurrency:
+                in_flight[_send_rlm_request(texts[next_index], options)] = next_index
+                next_index += 1
+            msg = _readline()
+            if msg.get("type") != "rlm_response" or msg.get("id") not in in_flight:
+                continue
+            index = in_flight.pop(msg["id"])
+            results[index] = msg.get("result", "") if msg.get("ok") else _rlm_error(msg)
+    return results
 
 
 def refine(instructions=None, global_=False):
@@ -202,7 +267,7 @@ class _StreamProxy:
             self.write(line)
 
 
-_NAMESPACE: dict = {"__name__": "__rlm__", "rlm": rlm, "refine": refine}
+_NAMESPACE: dict = {"__name__": "__rlm__", "rlm": rlm, "rlm_map": rlm_map, "refine": refine}
 
 
 def _execute(exec_id: int, code: str) -> dict:

@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 KERNEL = os.path.join(os.path.dirname(__file__), "..", "kernel", "rlm_kernel.py")
 
@@ -76,6 +77,59 @@ class Kernel:
         os.unlink(self.sock_path)
 
 
+def check_rlm_map(k) -> None:
+    code = "mapped = rlm_map(['p0', 'p1', 'p2'], contexts=['a', None, 'c'], concurrency=2, timeout=9, model='p/m')"
+    k.send({"type": "exec", "id": 30, "code": code})
+    time.sleep(0.3)
+    waiting = k.conn.recv(65536, socket.MSG_PEEK).count(b"\n")
+    check("rlm_map sends only `concurrency` requests at once", waiting == 2, repr(waiting))
+    first, second = k.recv(), k.recv()
+    check(
+        "rlm_map request shape",
+        [first["prompt"], second["prompt"]] == ["p0\n\na", "p1"]
+        and all(m["timeout"] == 9 and m["model"] == "p/m" for m in (first, second)),
+        repr((first, second)),
+    )
+    # Finish out of order, with a failure in the middle.
+    k.send({"type": "rlm_response", "id": second["id"], "ok": False, "error": "nope"})
+    third = k.recv()
+    check("rlm_map refills a free slot", third.get("prompt") == "p2\n\nc", repr(third))
+    k.send({"type": "rlm_response", "id": third["id"], "ok": True, "result": "R2"})
+    k.send({"type": "rlm_response", "id": first["id"], "ok": True, "result": "R0"})
+    r = k.wait_result()
+    check("rlm_map does not raise on a failed call", r["ok"], repr(r))
+    k.send({"type": "exec", "id": 31, "code": "mapped"})
+    r = k.wait_result()
+    check(
+        "rlm_map keeps input order and returns errors in place",
+        r["result"] == "['R0', RuntimeError('rlm() failed: nope'), 'R2']",
+        repr(r),
+    )
+
+    k.send({"type": "exec", "id": 32, "code": "rlm_map([])"})
+    r = k.wait_result()
+    check("rlm_map accepts no prompts", r["ok"] and r["result"] == "[]", repr(r))
+
+    k.send({"type": "exec", "id": 33, "code": "rlm_map([str(i) for i in range(10)], concurrency=99)"})
+    time.sleep(0.3)
+    waiting = k.conn.recv(65536, socket.MSG_PEEK).count(b"\n")
+    check("rlm_map caps concurrency at 8", waiting == 8, repr(waiting))
+    for _ in range(10):
+        k.send({"type": "rlm_response", "id": k.wait("rlm_request")["id"], "ok": True, "result": ""})
+    k.wait_result()
+
+    for args, error in (
+        ("'text'", "TypeError"),
+        ("['a'], contexts='b'", "TypeError"),
+        ("['a'], contexts=['b', 'c']", "ValueError"),
+        ("['a'], concurrency=0", "ValueError"),
+        ("['a'], model=''", "ValueError"),
+    ):
+        k.send({"type": "exec", "id": 34, "code": f"rlm_map({args})"})
+        r = k.wait_result()
+        check(f"rlm_map({args}) raises {error}", not r["ok"] and error in r["stderr"], repr(r))
+
+
 def main() -> None:
     snapshot_path = tempfile.mktemp(prefix="pi-rlm-snap-", suffix=".pickle")
 
@@ -108,7 +162,11 @@ def main() -> None:
         msg = k.recv()
         if msg["type"] == "rlm_request":
             check("rlm request shape", msg["prompt"] == "say hi" and msg["depth"] == 1, repr(msg))
-            check("rlm timeout defaults to host config", msg["timeout"] is None, repr(msg))
+            check(
+                "rlm timeout and model default to host config",
+                msg["timeout"] is None and msg["model"] is None,
+                repr(msg),
+            )
             k.send({"type": "rlm_response", "id": msg["id"], "ok": True, "result": "HI"})
         elif msg["type"] == "result":
             r = msg
@@ -123,16 +181,18 @@ def main() -> None:
     r = k.wait_result()
     check("rlm rejects a negative timeout", not r["ok"] and "ValueError" in r["stderr"], repr(r))
 
-    k.send({"type": "exec", "id": 8, "code": "rlm('boom', timeout=5)"})
+    k.send({"type": "exec", "id": 8, "code": "rlm('boom', timeout=5, model='p/m')"})
     while True:
         msg = k.recv()
         if msg["type"] == "rlm_request":
-            check("rlm forwards timeout", msg["timeout"] == 5, repr(msg))
+            check("rlm forwards timeout and model", msg["timeout"] == 5 and msg["model"] == "p/m", repr(msg))
             k.send({"type": "rlm_response", "id": msg["id"], "ok": False, "error": "max depth reached"})
         elif msg["type"] == "result":
             r = msg
             break
     check("rlm error surfaces as exception", not r["ok"] and "max depth reached" in r["stderr"], repr(r))
+
+    check_rlm_map(k)
 
     k.send({"type": "exec", "id": 9, "code": "out = refine('remember to run tests', global_=True)"})
     while True:
@@ -159,7 +219,7 @@ def main() -> None:
     check("snapshot saved", msg.get("ok") and "x" in msg.get("saved", []), repr(msg))
     check(
         "snapshot excludes host names",
-        not {"rlm", "refine", "user_prompt"} & set(msg.get("saved", [])),
+        not {"rlm", "rlm_map", "refine", "user_prompt"} & set(msg.get("saved", [])),
         repr(msg),
     )
     check("snapshot file exists", os.path.exists(snapshot_path))

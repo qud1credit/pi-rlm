@@ -56,9 +56,12 @@ Inside the kernel:
 ```python
 text = open("huge.log").read()          # big data stays in the REPL
 chunks = [text[i:i+50_000] for i in range(0, len(text), 50_000)]
-notes = [rlm("Summarize this chunk, keep all numbers", context=c) for c in chunks]
-len(notes), sum(len(n) for n in notes)  # repr of trailing expr is returned
+notes = rlm_map(["Summarize this chunk, keep all numbers"] * len(chunks), contexts=chunks)
+failed = [i for i, n in enumerate(notes) if isinstance(n, Exception)]
+len(notes), failed                      # repr of trailing expr is returned
 ```
+
+`rlm_map(prompts, contexts=None, concurrency=4, timeout=None, model=None)` runs independent `rlm()` calls in parallel and returns results in input order. A failed call puts a `RuntimeError` in its slot instead of raising, so one failure doesn't discard the rest. Concurrency is capped at 8 per call, but nested `rlm_map()` calls multiply it.
 
 `user_prompt` (the current user request) is injected into the namespace before each turn.
 
@@ -98,7 +101,8 @@ It is read on each spawn, so edits apply without a reload:
 ```json
 {
   "childExtensions": ["~/.pi/agent/npm/node_modules/pi-claude-bridge"],
-  "childTimeoutSeconds": 600
+  "childTimeoutSeconds": 600,
+  "childModel": "claude-bridge/claude-haiku-5-5"
 }
 ```
 
@@ -109,6 +113,8 @@ It is read on each spawn, so edits apply without a reload:
   this list.
 - `childTimeoutSeconds`: default 600, `0` disables. Override per call with
   `rlm(prompt, timeout=1800)`.
+- `childModel`: model for `rlm()` children, not refinements. Without it, children
+  use the parent's model. Override per call with `rlm(prompt, model="provider/model")`.
 
 ### Commands & flags
 
@@ -127,7 +133,7 @@ It is read on each spawn, so edits apply without a reload:
 
 - **No ipykernel, no ZeroMQ.** The extension owns both ends of a unix socket; the shim is ~250 lines of stdlib Python. Kernel boot is one `python3` spawn, lazily on the first cell.
 - **Cells are serialized**; `stream` messages mirror stdout/stderr live to the tool row. Esc sends SIGINT (a `KeyboardInterrupt` traceback, kernel survives); a grace timer escalates to SIGKILL and the next cell reboots with a fresh namespace.
-- **Sub-agents are child pi processes** (`--mode json -p --no-session --no-extensions -e <this extension> --rlm`), the pattern from pi's subagent example. They inherit the session's model and may recurse until the depth budget runs out.
+- **Sub-agents are child pi processes** (`--mode json -p --no-session --no-extensions -e <this extension> --rlm`), the pattern from pi's subagent example. They inherit the session's model unless `childModel` or `model=` is set, and may recurse until the depth budget runs out.
 - **Nested usage accounting**: child token/cost totals roll up onto the `ipython` tool result, so footer and `/session` totals include recursion.
 - **Compaction**: the kernel survives it; pi-rlm injects a namespace snapshot (variable names/types) after compaction so the model doesn't lose track of REPL state.
 - **Snapshots**: data survives restarts too — the namespace is pickled per session at shutdown and restored on resume.

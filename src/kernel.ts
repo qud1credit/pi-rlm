@@ -44,6 +44,8 @@ export interface RlmRequest {
 	depth: number;
 	/** seconds; unset uses the configured default, 0 disables it */
 	timeout?: number;
+	/** "provider/model"; unset uses the configured default */
+	model?: string;
 }
 
 export interface RlmReply {
@@ -174,6 +176,8 @@ export class KernelProcess {
 			this.server = createServer((sock) => {
 				this.socket = sock;
 				sock.setNoDelay(true);
+				// Decoding chunk by chunk would corrupt characters split across chunks.
+				sock.setEncoding("utf8");
 				sock.on("data", (chunk) => this.onData(chunk));
 				sock.on("close", () => this.onSocketClose(sock));
 				sock.on("error", () => {});
@@ -227,7 +231,7 @@ export class KernelProcess {
 	}
 
 	private onData(chunk: Buffer | string) {
-		this.buffer += chunk.toString("utf8");
+		this.buffer += chunk;
 		let idx: number;
 		while ((idx = this.buffer.indexOf("\n")) >= 0) {
 			const line = this.buffer.slice(0, idx);
@@ -277,6 +281,7 @@ export class KernelProcess {
 							prompt: String(m.prompt ?? ""),
 							depth: m.depth ?? this.opts.depth + 1,
 							timeout: m.timeout ?? undefined,
+							model: m.model ?? undefined,
 						},
 						this.activeSignal,
 					)

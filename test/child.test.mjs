@@ -15,6 +15,7 @@ const FAKE_PI = fileURLToPath(new URL("./fake-pi.mjs", import.meta.url));
 process.argv[1] = FAKE_PI;
 
 const { runChildRlm } = await import("../src/child.ts");
+const { KernelProcess } = await import("../src/kernel.ts");
 
 const configPath = join(agentDir, "pi-rlm", "config.json");
 const pidFile = join(agentDir, "pid");
@@ -76,6 +77,53 @@ test("invalid config names the file and field", async () => {
 	await assert.rejects(run("args"), /childExtensions must be/);
 	writeConfig({ childTimeoutSeconds: -1 });
 	await assert.rejects(run("args"), /childTimeoutSeconds must be/);
+	writeConfig({ childModel: "" });
+	await assert.rejects(run("args"), /childModel must be/);
+});
+
+test("model precedence: call, then config, then parent", async () => {
+	const modelPassed = async (options) => {
+		const args = JSON.parse((await run("args", options)).output);
+		return args[args.indexOf("--model") + 1];
+	};
+	assert.equal(await modelPassed({ parentModel: "p/parent" }), "p/parent");
+	writeConfig({ childModel: "p/config" });
+	assert.equal(await modelPassed({ parentModel: "p/parent" }), "p/config");
+	assert.equal(await modelPassed({ parentModel: "p/parent", model: "p/call" }), "p/call");
+});
+
+test("child output survives a character split across chunks", async () => {
+	assert.equal((await run("unicode")).output, "日本");
+});
+
+test("kernel requests survive characters split across socket chunks", async () => {
+	const context = "日本語é".repeat(50_000);
+	const received = [];
+	const kernel = new KernelProcess({
+		pythonPath: "python3",
+		kernelPath: fileURLToPath(new URL("../kernel/rlm_kernel.py", import.meta.url)),
+		depth: 0,
+		onRlmRequest: async (request) => {
+			received.push(request.prompt);
+			return { ok: true, result: "" };
+		},
+		onRefineRequest: async () => ({ scheduled: false }),
+	});
+	try {
+		await kernel.exec("rlm_map(['p'] * 4, contexts=['日本語é' * 50_000] * 4)");
+	} finally {
+		await kernel.shutdown();
+	}
+	assert.equal(received.length, 4);
+	assert.ok(received.every((prompt) => prompt === `p\n\n${context}`));
+});
+
+test("many parallel children share one exit listener", async () => {
+	const before = process.listenerCount("exit");
+	const pending = Array.from({ length: 12 }, () => run("args"));
+	assert.equal(process.listenerCount("exit"), before + 1);
+	assert.ok((await Promise.all(pending)).every((result) => result.ok));
+	assert.equal(process.listenerCount("exit"), before);
 });
 
 test("config timeout stops a hung child", async () => {

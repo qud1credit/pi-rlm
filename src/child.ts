@@ -7,7 +7,7 @@
  * can report nested cost.
  */
 
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Usage } from "@earendil-works/pi-ai";
@@ -55,8 +55,9 @@ export interface ChildRunOptions {
 	maxDepth: number;
 	/** absolute path to this extension's index.ts (passed as -e) */
 	extensionPath: string;
-	/** "provider/model" — defaults to the user's configured model */
+	/** "provider/model" for this call; defaults to childModel from config.json, then parentModel */
 	model?: string;
+	parentModel?: string;
 	cwd: string;
 	signal?: AbortSignal;
 	/** defaults to childTimeoutSeconds from config.json; 0 disables the timeout */
@@ -103,6 +104,23 @@ export function getPiInvocation(args: string[]): { command: string; args: string
 	return { command: "pi", args };
 }
 
+// A terminated child must take its own rlm() children down with it. They share
+// one exit listener because one per child trips Node's max-listeners warning.
+const liveChildren = new Set<ChildProcess>();
+const terminateLiveChildren = () => {
+	for (const proc of liveChildren) proc.kill("SIGTERM");
+};
+
+function trackChild(proc: ChildProcess): void {
+	if (liveChildren.size === 0) process.once("exit", terminateLiveChildren);
+	liveChildren.add(proc);
+}
+
+function untrackChild(proc: ChildProcess): void {
+	liveChildren.delete(proc);
+	if (liveChildren.size === 0) process.removeListener("exit", terminateLiveChildren);
+}
+
 /** Spawn `pi --mode json -p` with pre-built args and collect the final assistant text. */
 export async function runPiJson(args: string[], opts: PiJsonRunOptions): Promise<PiJsonRunResult> {
 	const usage = emptyUsage();
@@ -126,7 +144,7 @@ export async function runPiJson(args: string[], opts: PiJsonRunOptions): Promise
 			clearTimeout(timeoutTimer);
 			clearTimeout(killTimer);
 			opts.signal?.removeEventListener("abort", onAbort);
-			process.removeListener("exit", onParentExit);
+			untrackChild(proc);
 			resolve({ ...result, usage, turns, model, stopReason });
 		};
 
@@ -183,17 +201,17 @@ export async function runPiJson(args: string[], opts: PiJsonRunOptions): Promise
 			killTimer = setTimeout(() => proc.kill("SIGKILL"), KILL_GRACE_MS);
 		};
 		const onAbort = () => terminate("child pi was aborted");
-		// A terminated child must take its own rlm() children down with it.
-		const onParentExit = () => proc.kill("SIGTERM");
-		process.once("exit", onParentExit);
+		trackChild(proc);
 
 		// "close" waits for every holder of the pipes, so a surviving descendant
 		// could block it forever. After a kill, "exit" is enough.
 		proc.on("exit", () => {
 			if (terminationReason) finishTerminated();
 		});
-		proc.stdout.on("data", (d) => {
-			buffer += d.toString();
+		// Decoding chunk by chunk would corrupt characters split across chunks.
+		proc.stdout.setEncoding("utf8");
+		proc.stdout.on("data", (d: string) => {
+			buffer += d;
 			const lines = buffer.split("\n");
 			buffer = lines.pop() ?? "";
 			for (const line of lines) processLine(line);
@@ -271,7 +289,8 @@ export async function runChildRlm(opts: ChildRunOptions): Promise<ChildRunResult
 		String(opts.maxDepth),
 		...childExtensionArgs(config.extensions),
 	];
-	if (opts.model) args.push("--model", opts.model);
+	const model = opts.model ?? config.model ?? opts.parentModel;
+	if (model) args.push("--model", model);
 	args.push(opts.prompt);
 
 	const env = {

@@ -4,7 +4,7 @@
  * One extension, no fork:
  *   - `ipython` tool backed by a persistent Python kernel (unix socket +
  *     JSONL, stdlib-only shim — no ipykernel, no pip install)
- *   - `rlm(prompt, context=None, timeout=None)` inside the kernel → recursive sub-agents
+ *   - `rlm()` and `rlm_map()` inside the kernel → recursive sub-agents
  *     spawned as child `pi` processes that load this same extension
  *   - RLM mode (`pi --rlm` or `/rlm`): active tools collapse to ipython
  *     only and the system prompt is replaced with the RLM prompt
@@ -25,6 +25,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { addUsage, emptyUsage, runChildRlm } from "./child.ts";
+import { loadChildConfig } from "./config.ts";
 import { registerIpythonTool, type NestedUsage } from "./ipython-tool.ts";
 import { KernelProcess, type RlmReply, type RlmRequest } from "./kernel.ts";
 import { buildRlmAddendum, buildRlmSystemPrompt } from "./prompt.ts";
@@ -102,10 +103,9 @@ export default function (pi: ExtensionAPI) {
 	let pendingRefinement: { instructions?: string; scope: HarnessScope } | null = null;
 	let refineInFlight = false;
 
-	// Per-exec nested-usage accumulator. Kernel executions are serialized and
-	// rlm() requests only arrive while a cell runs, so this is race-free.
-	let nestedUsage = emptyUsage();
-	let nestedRlmCalls = 0;
+	// Replaced for each cell. Requests hold on to their own cell's accumulator, so
+	// children that outlive an aborted cell are not billed to the next one.
+	let nestedUsage: NestedUsage = { usage: emptyUsage(), rlmCalls: 0 };
 
 	const captureContext = (ctx: ExtensionContext) => {
 		lastCwd = ctx.cwd;
@@ -120,18 +120,20 @@ export default function (pi: ExtensionAPI) {
 				error: `rlm() max depth ${maxDepth} reached (this would be depth ${req.depth}). Continue without recursion.`,
 			};
 		}
+		const nested = nestedUsage;
 		const result = await runChildRlm({
 			prompt: req.prompt,
 			depth: req.depth,
 			maxDepth,
 			extensionPath: ENTRY_PATH,
-			model: lastModel,
+			model: req.model,
+			parentModel: lastModel,
 			cwd: lastCwd,
 			signal,
 			timeoutSeconds: req.timeout,
 		});
-		addUsage(nestedUsage, result.usage);
-		nestedRlmCalls++;
+		addUsage(nested.usage, result.usage);
+		nested.rlmCalls++;
 		if (!result.ok) {
 			return { ok: false, error: result.error ?? "rlm() child failed without an error message" };
 		}
@@ -170,10 +172,9 @@ export default function (pi: ExtensionAPI) {
 		getKernel,
 		getMaxDepth,
 		beginExec: () => {
-			nestedUsage = emptyUsage();
-			nestedRlmCalls = 0;
+			nestedUsage = { usage: emptyUsage(), rlmCalls: 0 };
 		},
-		endExec: (): NestedUsage => ({ usage: nestedUsage, rlmCalls: nestedRlmCalls }),
+		endExec: () => nestedUsage,
 		onContext: captureContext,
 		flushPendingUserPrompt,
 	});
@@ -352,10 +353,16 @@ export default function (pi: ExtensionAPI) {
 			const sub = args.trim();
 			if (sub === "status") {
 				const s = kernel?.stats;
+				let childModel: string;
+				try {
+					childModel = loadChildConfig().model ?? lastModel ?? "(session default)";
+				} catch (err) {
+					childModel = `unavailable: ${err instanceof Error ? err.message : String(err)}`;
+				}
 				const lines = [
 					`RLM mode: ${rlmMode ? "ON" : "OFF"}`,
 					`Depth: ${depth} / max ${getMaxDepth()}`,
-					`Model for rlm() children: ${lastModel ?? "(session default)"}`,
+					`Model for rlm() children: ${childModel}`,
 					s?.ready
 						? `Kernel: running (python ${s.python}, pid ${s.pid}, ${s.execs} cells, ${s.rlmCalls} rlm calls, ${s.restarts} restarts)`
 						: "Kernel: not started (boots on first ipython call)",
